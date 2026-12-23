@@ -77,6 +77,20 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// /private 失败提示持久意图：内存替身（本文件把 node:fs 整体换成了 mock）。
+const privateNoticeIntents = new Map<string, number>();
+const privateNoticeStoreBroken = { read: false, write: false };
+vi.mock('../src/services/private-notice-store.js', () => ({
+  readPrivateNoticeIntents: () => {
+    if (privateNoticeStoreBroken.read) throw new Error('journal corrupt');
+    return Object.fromEntries(privateNoticeIntents);
+  },
+  setPrivateNoticeIntent: (_app: string, id: string, at: number | undefined) => {
+    if (privateNoticeStoreBroken.write) throw new Error('journal unwritable');
+    if (at === undefined) privateNoticeIntents.delete(id); else if (!privateNoticeIntents.has(id)) privateNoticeIntents.set(id, at);
+  },
+}));
+
 const breakerAdmit = vi.hoisted(() => ({ fn: vi.fn((_key: string, _id: string, _limit: number) => true), notice: vi.fn((_key: string) => false) }));
 vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
@@ -398,7 +412,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
-import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, pendingAskTakesTopicTextReply, startLarkEventDispatcher, substitutePostCaption, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, pendingAskTakesTopicTextReply, startLarkEventDispatcher, substitutePostCaption, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers, deliverPrivateFailureNotice, privateFailureNoticeUuid, resumePrivateFailureNotices } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
@@ -1394,6 +1408,203 @@ function makeUserMessageEvent(opts: {
     },
   };
 }
+
+describe('group /private ingress', () => {
+  const mention = { key: '@_user_1', name: 'Bot A', id: { open_id: MY_OPEN_ID } };
+  const event = (messageId: string, text: string, options: Partial<Parameters<typeof makeUserMessageEvent>[0]> = {}) =>
+    makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, messageId, chatId: 'oc_private_test',
+      content: JSON.stringify({ text }), mentions: [mention], ...options });
+
+  it('keeps a private request out of input capture and all normal session handlers, without changing ordinary @', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), captureHumanInput: vi.fn(() => false), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    const privateEvent = event('om_private_group', '@_user_1 /private one\ntwo');
+    capturedHandlers['im.message.receive_v1'](privateEvent);
+    capturedHandlers['im.message.receive_v1'](privateEvent);
+    await flushEventWork();
+    expect(handlers.handlePrivateTurn).toHaveBeenCalledExactlyOnceWith({
+      larkAppId: MY_APP_ID, chatId: 'oc_private_test', messageId: 'om_private_group',
+      senderOpenId: USER_OPEN_ID, senderUnionId: undefined, question: 'one\ntwo',
+    });
+    expect(handlers.captureHumanInput).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    capturedHandlers['im.message.receive_v1'](event('om_private_control', '@_user_1 ordinary question'));
+    await flushEventWork();
+    expect(handlers.captureHumanInput).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handlePrivateTurn).toHaveBeenCalledOnce();
+  });
+
+  it('does not run for talk-only users, unaddressed messages, or bot senders', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], allowedChatGroups: ['oc_private_test'], regularGroupMentionMode: 'never' });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    capturedHandlers['im.message.receive_v1'](event('om_private_visitor', '@_user_1 /private question', { senderOpenId: 'ou_visitor' }));
+    capturedHandlers['im.message.receive_v1'](event('om_private_no_mention', '/private question', { mentions: [] }));
+    const fromBot = event('om_private_app', '@_user_1 /private question');
+    fromBot.sender.sender_type = 'app';
+    capturedHandlers['im.message.receive_v1'](fromBot);
+    await flushEventWork();
+    expect(handlers.handlePrivateTurn).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('only the bot in the leading @ prefix runs /private (not one mentioned inside the question)', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    const other = { key: '@_user_1', name: 'Bot B', id: { open_id: 'ou_other_bot' } };
+    const me = { key: '@_user_2', name: 'Bot A', id: { open_id: MY_OPEN_ID } };
+    capturedHandlers['im.message.receive_v1'](event('om_private_trailing', '@_user_1 /private ask @_user_2 later', { mentions: [other, me] }));
+    await flushEventWork();
+    expect(handlers.handlePrivateTurn).not.toHaveBeenCalled();
+    capturedHandlers['im.message.receive_v1'](event('om_private_multi', '@_user_1 @_user_2 /private ask', { mentions: [other, me] }));
+    await flushEventWork();
+    expect(handlers.handlePrivateTurn).toHaveBeenCalledOnce();
+  });
+
+  it('failure notice: stable uuid across retries, durable intent survives give-up and is resumed once on restart', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const calls = (id: string) => mockReplyMessage.mock.calls.filter((c: any[]) => c[1] === id);
+    mockReplyMessage.mockClear();
+    mockReplyMessage.mockRejectedValueOnce(new Error('down')).mockRejectedValueOnce(new Error('down'));
+    await expect(deliverPrivateFailureNotice(MY_APP_ID, 'om_private_retry', [1, 1, 1])).resolves.toBe(true);
+    expect(calls('om_private_retry')).toHaveLength(3);
+    expect(new Set(calls('om_private_retry').map((c: any[]) => c[5]))).toEqual(new Set([privateFailureNoticeUuid('om_private_retry')]));
+    await resumePrivateFailureNotices(MY_APP_ID, [1]);
+    expect(calls('om_private_retry')).toHaveLength(3); // confirmed → intent cleared, nothing resumed
+
+    mockReplyMessage.mockClear();
+    mockReplyMessage.mockRejectedValue(new Error('down'));
+    await expect(deliverPrivateFailureNotice(MY_APP_ID, 'om_private_gaveup', [1])).resolves.toBe(false);
+    expect(calls('om_private_gaveup')).toHaveLength(2);
+    mockReplyMessage.mockReset();
+    mockReplyMessage.mockImplementation(async () => 'msg-id');
+    await resumePrivateFailureNotices(MY_APP_ID, [1]); // simulated restart
+    expect(calls('om_private_gaveup')).toHaveLength(1);
+    expect(calls('om_private_gaveup')[0][5]).toBe(privateFailureNoticeUuid('om_private_gaveup'));
+    await resumePrivateFailureNotices(MY_APP_ID, [1]);
+    expect(calls('om_private_gaveup')).toHaveLength(1);
+  });
+
+  it('does not rerun the model while a failure notice for that message is still pending', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    privateNoticeIntents.set('om_private_fenced', Date.now());
+    capturedHandlers['im.message.receive_v1'](event('om_private_fenced', '@_user_1 /private again'));
+    await flushEventWork();
+    expect(handlers.handlePrivateTurn).not.toHaveBeenCalled();
+    privateNoticeIntents.delete('om_private_fenced');
+  });
+
+  it('unreadable journal: does not run the model but still gives a content-free failure notice', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    mockReplyMessage.mockClear();
+    privateNoticeStoreBroken.read = true;
+    try {
+      capturedHandlers['im.message.receive_v1'](event('om_private_corrupt', '@_user_1 /private secret question'));
+      await flushEventWork();
+      await flushEventWork();
+    } finally { privateNoticeStoreBroken.read = false; }
+    expect(handlers.handlePrivateTurn).not.toHaveBeenCalled();
+    const calls = mockReplyMessage.mock.calls.filter((c: any[]) => c[1] === 'om_private_corrupt');
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0][2])).not.toContain('secret question');
+  });
+
+  it('unwritable journal: the failure notice is still sent', async () => {
+    mockReplyMessage.mockClear();
+    privateNoticeStoreBroken.write = true;
+    try {
+      await expect(deliverPrivateFailureNotice(MY_APP_ID, 'om_private_unwritable', [1])).resolves.toBe(true);
+    } finally { privateNoticeStoreBroken.write = false; }
+    expect(mockReplyMessage.mock.calls.filter((c: any[]) => c[1] === 'om_private_unwritable')).toHaveLength(1);
+  });
+
+  it('journal and Lark both fail: in-process fallback is resumed by the pump and sent exactly once', async () => {
+    const calls = () => mockReplyMessage.mock.calls.filter((c: any[]) => c[1] === 'om_private_both_down');
+    mockReplyMessage.mockClear();
+    mockReplyMessage.mockRejectedValue(new Error('lark down'));
+    privateNoticeStoreBroken.write = true;
+    try {
+      await expect(deliverPrivateFailureNotice(MY_APP_ID, 'om_private_both_down', [1])).resolves.toBe(false);
+      expect(calls()).toHaveLength(2);
+      mockReplyMessage.mockReset();
+      mockReplyMessage.mockImplementation(async () => 'msg-id');
+      await resumePrivateFailureNotices(MY_APP_ID, [1]);
+      expect(calls()).toHaveLength(1);
+      await resumePrivateFailureNotices(MY_APP_ID, [1]);
+      expect(calls()).toHaveLength(1);
+    } finally { privateNoticeStoreBroken.write = false; }
+  });
+
+  it('in-process pending notice fences a later /private edit (after the 8h trigger claim) from rerunning the model', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    mockReplyMessage.mockRejectedValue(new Error('lark down'));
+    privateNoticeStoreBroken.write = true;
+    try {
+      // 只有进程内兜底；消息本身没有触发认领（相当于 8h 认领已过期后的编辑事件）。
+      await expect(deliverPrivateFailureNotice(MY_APP_ID, 'om_private_mem_fence', [1])).resolves.toBe(false);
+      capturedHandlers['im.message.receive_v1'](event('om_private_mem_fence', '@_user_1 /private again'));
+      await flushEventWork();
+      expect(handlers.handlePrivateTurn).not.toHaveBeenCalled();
+    } finally {
+      privateNoticeStoreBroken.write = false;
+      mockReplyMessage.mockReset();
+      mockReplyMessage.mockImplementation(async () => 'msg-id');
+      await resumePrivateFailureNotices(MY_APP_ID, [1]);
+    }
+  });
+
+  it('fence holds while a resumed in-process notice is still being sent (message has no trigger claim, as after the claim expired)', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => {}) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    mockReplyMessage.mockRejectedValue(new Error('lark down'));
+    privateNoticeStoreBroken.write = true;
+    let release!: (v: string) => void;
+    try {
+      await expect(deliverPrivateFailureNotice(MY_APP_ID, 'om_private_deferred', [1])).resolves.toBe(false);
+      mockReplyMessage.mockReset();
+      mockReplyMessage.mockImplementation(() => new Promise<string>(r => { release = r; }));
+      const resuming = resumePrivateFailureNotices(MY_APP_ID, [1]); // send now in flight
+      await flushEventWork();
+      capturedHandlers['im.message.receive_v1'](event('om_private_deferred', '@_user_1 /private again'));
+      // 屏障：同一 chat、同一入口的对照消息必须走到 handlePrivateTurn，证明上面那条也确实走到了准入判断。
+      capturedHandlers['im.message.receive_v1'](event('om_private_control_after', '@_user_1 /private control'));
+      await vi.waitFor(() => expect(handlers.handlePrivateTurn).toHaveBeenCalled());
+      expect(handlers.handlePrivateTurn.mock.calls.map((c: any[]) => c[0].messageId)).toEqual(['om_private_control_after']);
+      release('msg-id');
+      await resuming;
+    } finally {
+      privateNoticeStoreBroken.write = false;
+      mockReplyMessage.mockReset();
+      mockReplyMessage.mockImplementation(async () => 'msg-id');
+    }
+  });
+
+  it('posts a privacy-safe failure notice when private delivery throws', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), handlePrivateTurn: vi.fn(async () => { throw new Error('topic create failed'); }) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    mockReplyMessage.mockClear();
+    capturedHandlers['im.message.receive_v1'](event('om_private_fail', '@_user_1 /private secret question'));
+    await flushEventWork();
+    await flushEventWork();
+    const calls = mockReplyMessage.mock.calls.filter((c: any[]) => c[1] === 'om_private_fail');
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0][2])).not.toContain('secret question');
+  });
+});
 
 function makeHistoryMessage(opts: {
   senderOpenId?: string;

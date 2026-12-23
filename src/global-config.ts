@@ -456,6 +456,8 @@ export interface GlobalConfig {
    *  official public endpoints; per-Bot and environment layers take precedence. */
   larkOpenApiBaseUrls?: LarkOpenApiBaseUrls;
   codexAppTitlePrefix?: string;
+  /** Authorized one-human topic group for /private results. */
+  privateReplyTopicChatId?: string;
   /** Machine-wide LinkRef rollout setting. Missing keeps legacy behavior. */
   linkRefs?: LinkRefConfig;
   /** Machine-wide default prefix for groups created via `/group` or `/g`.
@@ -1542,6 +1544,9 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (codexAppTitlePrefix) out.codexAppTitlePrefix = codexAppTitlePrefix;
   const executionConcurrency = normalizeExecutionConcurrencyConfig(raw.executionConcurrency);
   if (executionConcurrency) out.executionConcurrency = executionConcurrency;
+  if (typeof raw.privateReplyTopicChatId === 'string' && /^oc_\w+$/.test(raw.privateReplyTopicChatId)) {
+    out.privateReplyTopicChatId = raw.privateReplyTopicChatId;
+  }
   const linkRefs = normalizeLinkRefConfig(raw.linkRefs);
   if (linkRefs) out.linkRefs = linkRefs;
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);

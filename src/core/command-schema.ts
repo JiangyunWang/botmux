@@ -256,7 +256,7 @@ export function commandSpec(cmd: string): CommandSpec | undefined {
  */
 const PRE_ROUTING_COMMANDS: ReadonlySet<string> = new Set([
   '/grant', '/revoke', '/introduce', '/summary', '/tabs', '/tab', '/mention-mode', '/secretary', '/assistant',
-  '/substitute', '/reply-mode', '/workflow', '/template', '/invite',
+  '/substitute', '/reply-mode', '/workflow', '/template', '/invite', '/private',
 ]);
 
 /**

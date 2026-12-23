@@ -113,6 +113,7 @@ import {
 } from './core/report-source-reply.js';
 import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
+import { runPrivateTurn, type PrivateTurnInput } from './im/lark/private-turn.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { isSchedulePrivateSessionChatId } from './core/types.js';
@@ -1522,7 +1523,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime, startPrivateNoticePump } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -10014,6 +10015,43 @@ const v3GateRunner = createV3GateRunner({
 // 每个 bot 的 EventHandlers，授权成功后重放消息时需要。
 // key = larkAppId，在 startLarkEventDispatcher 调用时写入。
 const botHandlers = new Map<string, EventHandlers>();
+
+async function handlePrivateTurn(input: PrivateTurnInput): Promise<void> {
+  const { larkAppId, chatId, messageId, senderOpenId } = input;
+  const destination = readGlobalConfig().privateReplyTopicChatId;
+  if (!destination) throw new Error('private reply topic is not configured');
+  return runPrivateTurn(input, {
+    authorize: async () => {
+      // A host-style, chatless turn must never inherit a group talk-only grant.
+      if (!getBot(larkAppId).resolvedAllowedUsers.includes(senderOpenId)
+          || feedbackMaintenanceActive(config.session.dataDir)) return false;
+      const gate = await evaluatePromptGate('prompt.submit', {
+        larkAppId, chatId, chatType: 'group', anchor: messageId, messageId,
+        senderOpenId, memberUnionId: input.senderUnionId, botSender: false,
+        talkReason: 'allowedUser', content: input.question,
+      });
+      return gate.allowed;
+    },
+    assertTopicRoute: () => {
+      if (readGlobalConfig().privateReplyTopicChatId !== destination
+          || !getBot(larkAppId).resolvedAllowedUsers.includes(senderOpenId)) {
+        throw new Error('private reply destination or requester authorization changed');
+      }
+    },
+    openTopic: (post, uuid, beforeWrite) => sendMessage(larkAppId, destination, post, 'post', uuid, undefined, {
+      beforeWrite, suppressHook: true,
+    }),
+    replyInTopic: (root, post, beforeWrite) => replyMessage(larkAppId, root, post, 'post', true, undefined, undefined, {
+      beforeWrite, suppressHook: true,
+    }),
+    run: request => triggerSessionTurn(request, { larkAppId, activeSessions }),
+    close: async virtualChatId => {
+      const session = activeSessions.get(sessionKey(virtualChatId, larkAppId));
+      if (session) await closeSessionForBackgroundCleanup(session.session.sessionId, 'private turn');
+    },
+    notice: kind => tr(`cmd.private_turn.${kind}`, undefined, localeForBot(larkAppId)),
+  });
+}
 
 const codexNotifierStores = new Map<string, CodexNotifierEventStore>();
 const codexNotifierDeliveries = new Map<string, Promise<{ status: 'accepted'; messageId: string }>>();
@@ -43823,6 +43861,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           return { kind: 'consumed' as const };
         },
       } : {}),
+      handlePrivateTurn,
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.
@@ -44019,6 +44058,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             : getChatModeStrict(cfg.larkAppId, chatId),
           timeoutMs: 300,
         });
+        // primary 模式不接 /private，但切模式前留下的失败提示意图仍要续投。
+        startPrivateNoticePump(cfg.larkAppId);
         const eventRuntime = createLarkEventDispatcherRuntime(
           cfg.larkAppId,
           cfg.larkAppSecret,

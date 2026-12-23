@@ -16,6 +16,7 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readPrivateNoticeIntents, setPrivateNoticeIntent } from '../../services/private-notice-store.js';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getLarkConnectionHealth } from './transport/connection-health.js';
 import {
@@ -113,6 +114,7 @@ import { applyDelegatedGrants } from './delegated-grant.js';
 import { tryHandleInviteCommand } from './invite-command.js';
 import { autoInviteOwnerOnGroupJoin } from '../../services/groups-store.js';
 import { tryHandleReplyModeCommand } from './reply-mode-command.js';
+import { parsePrivateTurnQuestion, type PrivateTurnInput } from './private-turn.js';
 import { tryHandleChatTabsCommand } from './chat-tabs-command.js';
 import { tryHandleMentionModeCommand } from './mention-mode-command.js';
 import { assistantGroupIsMultiUser, assistantSoloGroupOwnerCheck, tryHandleAssistantCommand, tryHandleAssistantMultiUserGroup } from './assistant-command.js';
@@ -6840,6 +6842,7 @@ async function pollMessageListenersOnce(
       if (signal?.aborted) return;
       if (silenceSubstitute) continue;
       const data = larkReceiveEventFromHistoryMessage(message, chatId);
+      if (groupPrivateTurnQuestion(data.message) !== undefined) continue;
       const rawSender = historyMessageSender(message);
       const resolved = resolveListenerSenderIdentity(rawSender, appIdToOpenId);
       const match = await evaluateMessageListenerWithDocumentTitles({
@@ -6969,6 +6972,7 @@ export interface EventHandlers {
   handleInternalTaskMessage?: InternalTaskIngressHandler;
   /** Host provider-ID mapping only; never infer peer trust from artifact text. */
   isInternalTaskArtifactPeer?: (input: Omit<InternalTaskProviderInput, 'text'>) => boolean;
+  handlePrivateTurn?: (input: PrivateTurnInput) => Promise<void>;
   /** Exact host-installed capture. Must synchronously persist before returning
    * true; thrown persistence errors must not fall through to ordinary routing. */
   captureHumanInput?: (data: any) => boolean;
@@ -7206,6 +7210,185 @@ export function extractMessageTextForRouting(message: any): string | null {
     }
   } catch { /* malformed content — skip */ }
   return null;
+}
+
+/** /private 失败提示的持久意图：消息 id → 首次记录时间。开跑前写入，答案发完或失败提示确认投递后删除；daemon 重启时续投；
+ *  超过 24 小时仍未投递视为终态（记 error 日志后删除）。不重跑模型、不含问题或答案。 */
+const PRIVATE_FAILURE_NOTICE_RETRY_MS = [1_000, 3_000, 10_000, 30_000, 60_000, 120_000, 300_000];
+const PRIVATE_FAILURE_NOTICE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** 日志写不进去、飞书也发不出去时的进程内兜底（定时泵会先尝试补落盘，再续投）。 */
+const inMemoryPrivateNotices = new Map<string, number>();
+
+/** 同一条请求的失败提示在所有重试、重启续投里共用一个幂等 uuid，避免响应丢失时重复发。 */
+export function privateFailureNoticeUuid(messageId: string): string {
+  return createHash('sha256').update(`private-fail:${messageId}`).digest('hex').slice(0, 32);
+}
+
+/** 隐私安全的失败提示：只说「没投递成功」，不含问题或答案；答案绝不回落到源群或私聊。
+ *  先落盘意图再发；退避重试约 9 分钟，确认投递才删除意图；仍失败则保留，由下次 daemon 启动续投。 */
+export async function deliverPrivateFailureNotice(larkAppId: string, messageId: string, delaysMs: number[] = PRIVATE_FAILURE_NOTICE_RETRY_MS): Promise<boolean> {
+  let durable = true;
+  try { setPrivateNoticeIntent(larkAppId, messageId, Date.now()); } catch (err) {
+    // 日志写不了也照样发提示，只是失去重启续投能力。
+    durable = false;
+    logger.error(`[private-turn:${larkAppId}] cannot persist failure-notice intent for ${messageId}: ${err}`);
+  }
+  const text = t('cmd.private_turn.delivery_failed', undefined, localeForBot(larkAppId));
+  for (let i = 0; ; i++) {
+    try {
+      await replyMessage(larkAppId, messageId, text, 'text', false, privateFailureNoticeUuid(messageId));
+      if (durable) {
+        try { setPrivateNoticeIntent(larkAppId, messageId, undefined); } catch (err) {
+          logger.error(`[private-turn:${larkAppId}] cannot clear failure-notice intent for ${messageId}: ${err}`);
+        }
+      }
+      return true;
+    } catch (err) {
+      if (i >= delaysMs.length) {
+        if (!durable) inMemoryPrivateNotices.set(`${larkAppId}:${messageId}`, Date.now());
+        logger.warn(`[private-turn:${larkAppId}] failure notice not delivered for ${messageId}; kept for ${durable ? 'restart' : 'in-process'} recovery: ${err}`);
+        return false;
+      }
+      await new Promise(r => setTimeout(r, delaysMs[i]));
+    }
+  }
+}
+
+/** 本进程正在执行（含失败提示退避重试）的 /private；定时泵跳过它们，避免把还在跑的请求报成失败。 */
+const activePrivateTurns = new Set<string>();
+
+/** 同步落盘意图后异步执行；成功才清意图，失败走失败提示。执行途中进程退出时意图留在盘上，由下次启动续投。 */
+export async function runPrivateTurnWithNotice(larkAppId: string, messageId: string, run: () => Promise<void>): Promise<void> {
+  const key = `${larkAppId}:${messageId}`;
+  activePrivateTurns.add(key);
+  try {
+    try { setPrivateNoticeIntent(larkAppId, messageId, Date.now()); } catch (err) {
+      logger.error(`[private-turn:${larkAppId}] cannot persist intent for ${messageId}; a crash will not be reported: ${err}`);
+    }
+    try {
+      await Promise.resolve().then(run);
+    } catch {
+      logger.warn(`[private-turn:${larkAppId}] private delivery failed for ${messageId}`);
+      await deliverPrivateFailureNotice(larkAppId, messageId);
+      return;
+    }
+    try { setPrivateNoticeIntent(larkAppId, messageId, undefined); } catch (err) {
+      logger.error(`[private-turn:${larkAppId}] cannot clear intent for ${messageId}: ${err}`);
+    }
+  } finally {
+    activePrivateTurns.delete(key);
+  }
+}
+
+/** 待投判定：true=有待投，false=没有，undefined=日志读不了（调用方给出失败提示，不跑模型）。 */
+function hasPendingPrivateNotice(larkAppId: string, messageId: string): boolean | undefined {
+  if (inMemoryPrivateNotices.has(`${larkAppId}:${messageId}`)) return true;
+  try { return messageId in readPrivateNoticeIntents(larkAppId); } catch (err) {
+    logger.error(`[private-turn:${larkAppId}] private notice journal unreadable: ${err}`);
+    return undefined;
+  }
+}
+
+const PRIVATE_NOTICE_PUMP_MS = 10 * 60 * 1000;
+const privateNoticePumps = new Map<string, ReturnType<typeof setInterval>>();
+/** 进程内每个 bot 只起一个定时泵：启动先续投一次，之后每 10 分钟续投待投意图，直到投递确认或 24 小时终态。 */
+export function startPrivateNoticePump(larkAppId: string, intervalMs: number = PRIVATE_NOTICE_PUMP_MS): () => void {
+  if (!privateNoticePumps.has(larkAppId)) {
+    let running = false;
+    const tick = () => {
+      if (running) return;
+      running = true;
+      void resumePrivateFailureNotices(larkAppId, [])
+        .catch(err => logger.warn(`[private-turn:${larkAppId}] private notice pump failed: ${err}`))
+        .finally(() => { running = false; });
+    };
+    tick();
+    const timer = setInterval(tick, intervalMs);
+    timer.unref?.();
+    privateNoticePumps.set(larkAppId, timer);
+  }
+  return () => {
+    const timer = privateNoticePumps.get(larkAppId);
+    if (timer) clearInterval(timer);
+    privateNoticePumps.delete(larkAppId);
+  };
+}
+
+/** daemon 启动时续投上次没投递成功的失败提示；超过 24 小时的意图作为终态丢弃。 */
+export async function resumePrivateFailureNotices(larkAppId: string, delaysMs?: number[]): Promise<void> {
+  const now = Date.now();
+  // 进程内兜底：先尝试补落盘（成功就交给下面的持久意图续投），补不进去就直接续投一次。
+  for (const [key, at] of [...inMemoryPrivateNotices]) {
+    if (!key.startsWith(`${larkAppId}:`)) continue;
+    const messageId = key.slice(larkAppId.length + 1);
+    if (now - at > PRIVATE_FAILURE_NOTICE_TTL_MS) {
+      logger.error(`[private-turn:${larkAppId}] in-process failure notice for ${messageId} expired undelivered; dropping`);
+      inMemoryPrivateNotices.delete(key);
+      continue;
+    }
+    // 发送期间保留 key，让 /private 准入的防重跑围栏一直生效；补落盘或确认投递后才删。
+    try { setPrivateNoticeIntent(larkAppId, messageId, at); inMemoryPrivateNotices.delete(key); } catch {
+      if (await deliverPrivateFailureNotice(larkAppId, messageId, delaysMs)) inMemoryPrivateNotices.delete(key);
+      else inMemoryPrivateNotices.set(key, at);
+    }
+  }
+  for (const [messageId, at] of Object.entries(readPrivateNoticeIntents(larkAppId))) {
+    // 前一条发送期间，这条可能已被投递并清掉，或又在本进程里执行；不能照旧快照重发。
+    if (activePrivateTurns.has(`${larkAppId}:${messageId}`) || !(messageId in readPrivateNoticeIntents(larkAppId))) continue;
+    if (now - at > PRIVATE_FAILURE_NOTICE_TTL_MS) {
+      logger.error(`[private-turn:${larkAppId}] failure notice for ${messageId} expired undelivered; dropping intent`);
+      setPrivateNoticeIntent(larkAppId, messageId, undefined);
+      continue;
+    }
+    await deliverPrivateFailureNotice(larkAppId, messageId, delaysMs);
+  }
+}
+
+/**
+ * /private 只认**前导** @：被点名执行的 bot 必须出现在命令词之前的那串 @ 里。
+ * 问题正文里顺带 @ 到的其他 bot 不能被当成执行者（否则会多跑一份并多发一份答案）。
+ * text 消息按原始 `@_user_N` 占位符取前导段；post 消息取首段里首个非空文本前的 `at` 节点。
+ */
+export function privateTurnLeadingMentions(message: any): any[] {
+  const mentions: any[] = Array.isArray(message?.mentions) ? message.mentions : [];
+  let body: any;
+  try { body = JSON.parse(message?.content ?? '{}'); } catch { return []; }
+  const out: any[] = [];
+  if (typeof body?.text === 'string') {
+    let s = body.text.trimStart();
+    for (;;) {
+      const m = s.match(/^@_user_\d+/);
+      if (!m) break;
+      const hit = mentions.find(x => x?.key === m[0]);
+      if (hit) out.push(hit);
+      s = s.slice(m[0].length).trimStart();
+    }
+    return out;
+  }
+  const inner = body?.zh_cn ?? body?.en_us ?? body;
+  const first = Array.isArray(inner?.content) ? inner.content.find((p: any) => Array.isArray(p) && p.length > 0) : undefined;
+  if (!Array.isArray(first)) return out;
+  for (const node of first) {
+    if (node?.tag === 'text') {
+      if (typeof node.text === 'string' && node.text.trim() !== '') break;
+      continue;
+    }
+    if (node?.tag !== 'at') break;
+    const hit = mentions.find(x => x?.key === node.user_id);
+    out.push(hit ?? { openId: node.user_id });
+  }
+  return out;
+}
+
+function groupPrivateTurnQuestion(message: any): string | undefined {
+  if (message?.chat_type !== 'group' && message?.chat_type !== 'topic') return undefined;
+  const text = extractMessageTextForRouting(message);
+  if (!text) return undefined;
+  const mentions = Array.isArray(message.mentions)
+    ? message.mentions.filter((m: any) => typeof m?.name === 'string' && m.name)
+    : undefined;
+  return parsePrivateTurnQuestion(stripLeadingMentions(text, mentions));
 }
 
 /**
@@ -9112,6 +9295,43 @@ export function createLarkEventDispatcherRuntime(
             // No capture claimed it; continue through the ordinary DM gates below.
           }
         }
+      }
+
+      // Consume the private directive before capture, shared-session routing,
+      // and listeners can treat it as a normal group prompt. No error or
+      // missing handler on this branch may fall through to group delivery.
+      const privateQuestion = groupPrivateTurnQuestion(message);
+      if (privateQuestion !== undefined) {
+        const senderOpenId = sender?.sender_id?.open_id;
+        const bot = getBot(larkAppId);
+        if (sender?.sender_type !== 'user' || !/^ou_\w+$/.test(senderOpenId ?? '')
+            || !/^oc_\w+$/.test(chatId ?? '') || !/^om_\w+$/.test(messageId ?? '')
+            || !messageMentionsBot({ mentions: privateTurnLeadingMentions(message) }, larkAppId, bot.botOpenId)
+            || !bot.resolvedAllowedUsers.includes(senderOpenId)) return;
+        // Private delivery does not run from a replica without the durable
+        // outbox fence. Never fall back to its ordinary canonical turn route.
+        if (primary) return ignoredUnsupportedPrimarySideEffect('private reply');
+        const handlePrivateTurn = handlers.handlePrivateTurn;
+        if (!handlePrivateTurn || isMessageTriggerClaimed(larkAppId, messageId)) return;
+        // 失败提示还在待投（意图保留最长 24 小时，长于触发认领的 8 小时）：不重跑模型。
+        const pending = hasPendingPrivateNotice(larkAppId, messageId);
+        if (pending === true) return;
+        if (pending === undefined) {
+          // 日志坏了：不跑模型，但给已授权的请求者一个不含内容的失败提示，不静默吞掉。
+          markMessageTriggered(larkAppId, messageId);
+          void deliverPrivateFailureNotice(larkAppId, messageId)
+            .catch(err => logger.warn(`[private-turn:${larkAppId}] failure notice failed for ${messageId}: ${err}`));
+          return;
+        }
+        // 先落意图再认领：两步之间或运行途中崩溃，重启后都会补发失败提示。
+        const turn = runPrivateTurnWithNotice(larkAppId, messageId, () => handlePrivateTurn({
+          larkAppId, chatId, messageId, senderOpenId,
+          senderUnionId: sender.sender_id?.union_id,
+          question: (message.message_type ?? message.msg_type) === 'text' ? privateQuestion : '',
+        }));
+        markMessageTriggered(larkAppId, messageId);
+        void turn.catch(err => logger.warn(`[private-turn:${larkAppId}] failure notice failed for ${messageId}: ${err}`));
+        return;
       }
 
       // 群聊上下文共享：静默旁听写入（group-context-ingest），放在任何 sender 分支 /
@@ -12026,6 +12246,7 @@ export function createLarkEventDispatcherRuntime(
       if (privateIngress && data?.message?.chat_type !== 'p2p') data = { ...data, __oncallPrivateGroupIngress: true };
       // 断线补收的旧消息不交给输入捕获：等待中的绑定可能是之后才建的，旧话不能替人确认。
       if (!runtimeOptions.enqueuePrimary && !privateIngress && data?.__durableRecovery?.ingressGap !== true
+          && groupPrivateTurnQuestion(data?.message) === undefined
           && handlers.captureHumanInput?.(data)) {
         if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
         return;
@@ -12635,7 +12856,8 @@ export function createLarkEventDispatcherRuntime(
           }
           if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {
-              if (handlers.captureHumanInput?.(message.data)) {
+              if (groupPrivateTurnQuestion((message.data as any)?.message) === undefined
+                  && handlers.captureHumanInput?.(message.data)) {
                 markMessageTriggered(larkAppId, message.messageId);
                 return Promise.resolve({
                   kind: 'ignored' as const,
@@ -12684,6 +12906,7 @@ export function startLarkEventDispatcher(
   durableInboxShadow?: DurableInboxStore,
   clientAssertion?: LarkClientAssertionConfig,
 ): LarkConnection {
+  startPrivateNoticePump(larkAppId);
   return createLarkEventDispatcherRuntime(
     larkAppId,
     larkAppSecret,
